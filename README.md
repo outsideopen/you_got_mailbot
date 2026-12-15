@@ -23,6 +23,11 @@ the Pi user's existing AWS configuration. `publisher/s3.py` uses the existing
 `oo-prod-mailbot` bucket and public-read JPEGs so Slack can fetch the images.
 This preserves the existing photo visibility; do not commit credentials or photos.
 
+Capture and uploaded JPEGs are **1280 × 960** (four times the pixels of the old
+640 × 480 images). `CAPTURE_RESOLUTION` in `camera/cam.py` configures both the
+camera and its RGB buffer. Face detection still uses a separate 300 × 300 copy,
+not the full-resolution image; Slack may scale its preview.
+
 The OpenCV Caffe face detector uses the two model files in `camera/`. Its
 confidence threshold remains 0.96, camera rotation 90 degrees, and door
 brightness threshold 100.
@@ -31,9 +36,27 @@ brightness threshold 100.
 
 - Capture at 5 fps and sample fresh frames at 2 fps, rather than repeatedly
   processing the same frame in a busy loop. Two samples confirm door transitions.
-- Hold at most 20 open-door frames (about 18 MiB of pixels). Search at most
-  three representative frames, with a 20-second budget checked between DNN
-  calls. A single inference can exceed that budget on a Pi Zero.
+- Hold at most eight full-resolution candidates (about 28 MiB of pixels) across
+  the **whole opening**, not just its final seconds. Adaptive time bins keep
+  the best-quality photograph in each interval and merge neighboring intervals
+  as the opening gets longer, preserving useful early candidates.
+- Cheaply score sharpness and exposure on grayscale images no larger than
+  160 pixels across, only while the door is bright and outside the cooldown.
+  Shortlist the best photo from each of up to three temporal segments, then
+  search the highest-quality candidate first.
+- Compare all qualifying faces in the searched candidates rather than stopping
+  at the first acceptable detection. Face-crop sharpness/exposure contributes
+  55% of the ranking, face size 30%, and detector confidence 15%. Confidence
+  must still exceed 0.96; tiny faces (under 24 pixels across either dimension),
+  invalid boxes, and nonfinite detections are ignored. Only the winning image
+  copy is annotated. Without an accepted face, post the highest-quality retained
+  photograph instead of automatically choosing the middle one.
+- Perform at most three DNN inferences per opening, with a **45-second soft
+  budget** so a ~21-second inference still leaves room to compare a second
+  frame. Check elapsed time and the slowest completed inference before starting
+  another; one unexpectedly slow call can overrun the budget. The watchdog still
+  handles a call that never returns. No DNN work runs continuously while idle
+  or while collecting frames.
 - Fail on camera-thread errors or a 10-second wait without a fresh frame.
 - Bound S3/Slack request timeouts, check Slack's `ok` response, and retain
   failed posts in `camera/image/pending/` for retry every 60 seconds, including
@@ -59,13 +82,33 @@ python3 -m unittest discover -s tests -v
 
 These standard-library tests mock camera, OpenCV, AWS, and Slack. They require
 no Pi hardware, third-party packages, or credentials and do not post messages.
-They also run on the Pi's Python 3.5.
+They also run on the Pi's Python 3.5. Additional synthetic-image tests use real
+OpenCV/NumPy when available (as on the Pi) and otherwise skip automatically.
+
+The quality scores are heuristics, not proof that a person or face is present.
+The selected image is the best among the retained/searched candidates, not a
+guaranteed best frame from the entire video. Capture frame rate and automatic
+exposure are unchanged; inspect real delivery photographs before changing shutter
+speed or exposure limits, especially in the mailbox's changing light.
 
 ## Deploying to the existing Pi
 
-See [deploy/README.md](deploy/README.md) for backup, transfer, service installation,
-removing the two-hour reboot workaround, verification, and rollback. Merely
-committing these changes does not change the running Pi.
+From the Mac, push this checkout (including uncommitted changes) to the existing
+systemd installation:
+
+```sh
+./deploy/deploy.sh --dry-run  # preview only; no Pi files/services changed
+./deploy/deploy.sh           # default SSH alias: mailbox
+```
+
+The updater tests a snapshot locally and on the Pi before changing the service,
+backs up privately, preserves credentials/photos/logs, and rolls back code and
+the service unit if installation or startup checks fail. It does not reboot,
+git-pull, change cron, or upgrade dependencies.
+
+See [deploy/README.md](deploy/README.md) for requirements, optional SSH host,
+first-time service installation, verification, and rollback. Merely committing
+these changes does not change the running Pi.
 
 ## Acknowledgements
 
