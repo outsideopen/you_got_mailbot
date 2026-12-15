@@ -6,6 +6,11 @@ import numpy as np
 from picamera.array import PiRGBArray
 from picamera import PiCamera
 
+from camera.selection import image_quality
+
+
+CAPTURE_RESOLUTION = (1280, 960)
+
 
 class Camera:
     """Own captured pixels and fail fast if capture stops producing fresh frames."""
@@ -23,18 +28,18 @@ class Camera:
         self.stopping = False
         self.cap = PiCamera()
         try:
-            self.cap.resolution = (640, 480)
+            self.cap.resolution = CAPTURE_RESOLUTION
             self.cap.rotation = 90
             self.cap.framerate = 5
             self.cap.led = False
-            self.rawCapture = PiRGBArray(self.cap, size=(640, 480))
+            self.rawCapture = PiRGBArray(self.cap, size=CAPTURE_RESOLUTION)
             self.captureThread = Thread(target=self.__captureFrame)
             self.captureThread.daemon = True
             self.captureThread.start()
         except Exception:
             self.cap.close()
             raise
-        print("done")
+        print("camera ready: {}x{} at 5 fps".format(*CAPTURE_RESOLUTION))
 
     def __captureFrame(self):
         try:
@@ -81,6 +86,9 @@ class Camera:
 
     def convertGray(self, frame):
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    def frameQuality(self, grayFrame):
+        return image_quality(grayFrame)
 
     def getFaces(self, frame):
         self.net.setInput(cv2.dnn.blobFromImage(

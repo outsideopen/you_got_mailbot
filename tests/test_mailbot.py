@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, call, mock_open, patch
 
 import main
+from camera.selection import FrameCandidate
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,8 +26,8 @@ class DoorTests(unittest.TestCase):
     def setUp(self):
         self.detector = main.DoorDetector()
 
-    def sample(self, brightness, now, frame=None):
-        return self.detector.update(frame, brightness, now)
+    def sample(self, brightness, now, frame=None, quality=0.0):
+        return self.detector.update(frame, brightness, now, quality)
 
     def test_closed_mailbox_does_not_buffer_or_trigger(self):
         for now in range(100):
@@ -43,16 +44,26 @@ class DoorTests(unittest.TestCase):
         self.sample(150, 0, "first")
         self.sample(150, 1, "second")
         self.assertIsNone(self.sample(10, 2))
-        self.assertEqual(self.sample(10, 3), ["first", "second"])
+        self.assertEqual([item.frame for item in self.sample(10, 3)], ["first", "second"])
         self.assertIsNone(self.sample(10, 4))
         self.assertEqual(len(self.detector.frames), 0)
 
     def test_long_open_door_has_bounded_memory(self):
         for now in range(1000):
             self.sample(150, now, now)
-        self.assertEqual(len(self.detector.frames), main.MAX_OPEN_FRAMES)
+        self.assertLessEqual(len(self.detector.frames), main.MAX_OPEN_FRAMES)
         self.sample(10, 1000)
-        self.assertEqual(self.sample(10, 1001), list(range(980, 1000)))
+        frames = self.sample(10, 1001)
+        self.assertEqual(frames[0].frame, 0)
+        self.assertGreaterEqual(frames[-1].frame, 750)
+
+    def test_high_quality_early_frame_survives_long_opening(self):
+        self.sample(150, 0, "early good photo", quality=1.0)
+        for now in range(1, 1000):
+            self.sample(150, now, now, quality=0.2)
+        self.sample(10, 1000)
+        frames = self.sample(10, 1001)
+        self.assertEqual(frames[0].frame, "early good photo")
 
     def test_cooldown_then_next_delivery(self):
         for now, brightness in enumerate([150, 150, 10, 10]):
@@ -62,7 +73,7 @@ class DoorTests(unittest.TestCase):
         self.sample(150, 33, "next1")
         self.sample(150, 34, "next2")
         self.sample(10, 35)
-        self.assertEqual(self.sample(10, 36), ["next1", "next2"])
+        self.assertEqual([item.frame for item in self.sample(10, 36)], ["next1", "next2"])
 
 
 class OutboxTests(unittest.TestCase):
@@ -157,6 +168,18 @@ class CameraTests(unittest.TestCase):
         self.camera.capture_error = None
         self.camera.stopping = False
 
+    def test_capture_resolution_and_rgb_buffer_match(self):
+        with patch.object(self.module, "Thread"), patch("builtins.print"):
+            camera = self.module.Camera()
+        self.assertEqual(camera.cap.resolution, (1280, 960))
+        self.module.PiRGBArray.assert_called_once_with(camera.cap, size=(1280, 960))
+        self.assertEqual(camera.cap.framerate, 5)
+        camera.close()
+
+    def test_retained_full_resolution_pixels_fit_memory_budget(self):
+        width, height = self.module.CAPTURE_RESOLUTION
+        self.assertLessEqual(width * height * 3 * main.MAX_OPEN_FRAMES, 32 * 1024 * 1024)
+
     def test_startup_waits_for_first_frame_instead_of_returning_none(self):
         with self.assertRaisesRegex(RuntimeError, "no fresh camera frame"):
             self.camera.getFrame(timeout=0)
@@ -211,50 +234,119 @@ class CameraTests(unittest.TestCase):
 
 
 class FaceSearchTests(unittest.TestCase):
-    def test_slow_inference_exhausts_budget_before_next_frame(self):
-        camera = Mock()
-        camera.getFaces.return_value.shape = (1, 1, 0, 7)
-        with patch.dict(sys.modules, {"cv2": Mock(), "numpy": Mock()}), \
-                patch.object(main.time, "monotonic", side_effect=[0, 0, 21]), \
-                patch.object(main, "notify") as notify:
-            selected, face = main.select_frame(camera, list(range(20)), Mock())
-        self.assertEqual((selected, face), (10, False))
-        camera.getFaces.assert_called_once_with(10)
-        notify.assert_called_once_with("WATCHDOG=1")
+    class Detections:
+        def __init__(self, *faces):
+            self.rows = [[0, 0, confidence] + list(box) for confidence, box in faces]
+            self.shape = (1, 1, len(faces), 7)
 
-    def test_no_face_search_is_bounded_and_keeps_middle_frame(self):
-        camera = Mock()
-        camera.getFaces.return_value.shape = (1, 1, 0, 7)
-        frames = list(range(20))
-        with patch.dict(sys.modules, {"cv2": Mock(), "numpy": Mock()}):
-            selected, face = main.select_frame(camera, frames, Mock())
-        self.assertEqual((selected, face), (10, False))
-        self.assertEqual(camera.getFaces.call_args_list, [call(10), call(19), call(0)])
+        def __getitem__(self, key):
+            return self.rows[key[2]][key[3]]
+
+    def setUp(self):
+        self.camera = Mock(minimumConfidence=0.96)
+        self.camera.getFaces.return_value = self.Detections()
+        self.camera.frameQuality.return_value = 0.8
+        self.cv2 = Mock()
+        self.log = Mock()
+
+    def candidates(self, qualities):
+        candidates = []
+        for index, quality in enumerate(qualities):
+            frame = MagicMock(name="frame{}".format(index))
+            frame.shape = (480, 640, 3)
+            candidates.append(FrameCandidate(frame, index, quality))
+        return candidates
+
+    def select(self, candidates):
+        with patch.dict(sys.modules, {"cv2": self.cv2}), \
+                patch.object(main.time, "monotonic", return_value=0), \
+                patch.object(main, "notify"):
+            return main.select_frame(self.camera, candidates, self.log)
+
+    def test_slow_inference_allows_comparison_but_does_not_start_over_budget(self):
+        candidates = self.candidates([0.9, 0.8, 0.7])
+        with patch.dict(sys.modules, {"cv2": self.cv2}), \
+                patch.object(main.time, "monotonic", side_effect=[0, 0, 21, 21, 42, 42]), \
+                patch.object(main, "notify") as notify:
+            selected, face = main.select_frame(self.camera, candidates, self.log)
+        self.assertFalse(face)
+        self.assertIs(selected, candidates[0].frame)
+        self.assertEqual(self.camera.getFaces.call_count, 2)
+        self.assertEqual(notify.call_args_list, [call("WATCHDOG=1"), call("WATCHDOG=1")])
+
+    def test_no_face_uses_highest_quality_photo_not_middle(self):
+        candidates = self.candidates([0.9, 0.2, 0.7])
+        selected, face = self.select(candidates)
+        self.assertFalse(face)
+        self.assertIs(selected, candidates[0].frame)
+        self.assertEqual(self.camera.getFaces.call_args_list,
+                         [call(candidates[index].frame) for index in (0, 2, 1)])
+
+    def test_search_is_capped_at_three_inferences(self):
+        self.select(self.candidates([0.5] * 100))
+        self.assertEqual(self.camera.getFaces.call_count, main.MAX_FACE_FRAMES)
 
     def test_short_events_do_not_search_duplicate_frames(self):
-        camera = Mock()
-        camera.getFaces.return_value.shape = (1, 1, 0, 7)
-        with patch.dict(sys.modules, {"cv2": Mock(), "numpy": Mock()}):
-            main.select_frame(camera, ["first", "second"], Mock())
-        self.assertEqual(camera.getFaces.call_args_list, [call("second"), call("first")])
+        candidates = self.candidates([0.9, 0.2])
+        self.select(candidates)
+        self.assertEqual(self.camera.getFaces.call_args_list,
+                         [call(candidate.frame) for candidate in candidates])
 
-    def test_face_uses_copy_and_stops_search_early(self):
-        camera = Mock(minimumConfidence=0.96)
-        detections = MagicMock()
-        detections.shape = (1, 1, 1, 7)
-        box = MagicMock()
-        box.__mul__.return_value.astype.return_value = [10, 20, 200, 220]
-        detections.__getitem__.side_effect = lambda key: 0.99 if key[3] == 2 else box
-        camera.getFaces.return_value = detections
-        frames = [Mock(), Mock(), Mock()]
-        frames[1].copy.return_value.shape = (480, 640, 3)
-        cv2 = Mock()
-        with patch.dict(sys.modules, {"cv2": cv2, "numpy": Mock()}):
-            selected, face = main.select_frame(camera, frames, Mock())
+    def test_better_later_face_wins_instead_of_first_acceptable_face(self):
+        candidates = self.candidates([0.9, 0.8, 0.7])
+        self.camera.getFaces.return_value = self.Detections((0.99, (0.1, 0.1, 0.6, 0.6)))
+        self.camera.frameQuality.side_effect = [0.2, 0.95, 0.5]
+        selected, face = self.select(candidates)
         self.assertTrue(face)
-        self.assertIs(selected, frames[1].copy.return_value)
-        camera.getFaces.assert_called_once_with(frames[1])
-        self.assertIs(cv2.rectangle.call_args[0][0], selected)
+        self.assertIs(selected, candidates[1].frame.copy.return_value)
+        self.assertEqual(self.camera.getFaces.call_count, 3)
+        candidates[0].frame.copy.assert_not_called()
+        candidates[2].frame.copy.assert_not_called()
+        self.assertIs(self.cv2.rectangle.call_args[0][0], selected)
+
+    def test_all_faces_in_one_frame_are_compared_and_original_is_untouched(self):
+        candidate = self.candidates([0.9])[0]
+        self.camera.getFaces.return_value = self.Detections(
+            (0.999, (0.1, 0.1, 0.2, 0.2)), (0.97, (0.2, 0.2, 0.7, 0.7)))
+        selected, face = self.select([candidate])
+        self.assertTrue(face)
+        self.assertIs(selected, candidate.frame.copy.return_value)
+        self.assertEqual(self.camera.frameQuality.call_count, 2)
+        self.assertEqual(self.cv2.rectangle.call_args[0][1:3], ((128, 96), (447, 335)))
+
+    def test_invalid_tiny_and_nonfinite_detections_are_ignored(self):
+        candidates = self.candidates([0.9])
+        self.camera.getFaces.return_value = self.Detections(
+            (float("nan"), (0.1, 0.1, 0.5, 0.5)),
+            (0.99, (float("inf"), 0.1, 0.5, 0.5)),
+            (0.99, (float("nan"), 0.1, 0.5, 0.5)),
+            (0.99, (0.5, 0.5, 0.1, 0.1)),
+            (0.99, (0.1, 0.1, 0.11, 0.11)),
+            (0.99, (-2, -2, -1, -1)),
+            (0.96, (0.1, 0.1, 0.5, 0.5)),
+            (1.01, (0.1, 0.1, 0.5, 0.5)))
+        selected, face = self.select(candidates)
+        self.assertFalse(face)
+        self.assertIs(selected, candidates[0].frame)
+        self.camera.frameQuality.assert_not_called()
+
+    def test_face_crop_is_clamped_to_actual_image(self):
+        candidates = self.candidates([0.9])
+        self.camera.getFaces.return_value = self.Detections((0.99, (-0.1, -0.1, 1.2, 1.2)))
+        self.select(candidates)
+        self.assertEqual(candidates[0].frame.__getitem__.call_args,
+                         call((slice(0, 480), slice(0, 640))))
+
+    def test_budget_expiry_still_returns_best_completed_face(self):
+        candidates = self.candidates([0.9, 0.8, 0.7])
+        self.camera.getFaces.return_value = self.Detections((0.99, (0.1, 0.1, 0.6, 0.6)))
+        with patch.dict(sys.modules, {"cv2": self.cv2}), \
+                patch.object(main.time, "monotonic", side_effect=[0, 0, 30, 30]), \
+                patch.object(main, "notify"):
+            selected, face = main.select_frame(self.camera, candidates, self.log)
+        self.assertTrue(face)
+        self.assertIs(selected, candidates[0].frame.copy.return_value)
+        self.camera.getFaces.assert_called_once_with(candidates[0].frame)
 
 
 class PublisherTests(unittest.TestCase):
@@ -344,6 +436,25 @@ class WatchdogTests(unittest.TestCase):
         log_module.Log.return_value.close.assert_called_once_with()
         self.assertEqual(notify.call_args_list[:2], [call("READY=1"), call("WATCHDOG=1")])
         self.assertEqual(notify.call_args_list.count(call("WATCHDOG=1")), 1)
+        camera.frameQuality.assert_not_called()
+
+    def test_quality_scoring_only_runs_while_bright_and_outside_cooldown(self):
+        camera_module, log_module, storage_module, slack_module = [Mock() for _ in range(4)]
+        camera = camera_module.Camera.return_value
+        camera.getFrame.side_effect = [object() for _ in range(5)] + [RuntimeError("stop test")]
+        camera.averageGraySpace.side_effect = [150, 150, 10, 10, 150]
+        camera.frameQuality.return_value = 0.8
+        with patch.dict(sys.modules, {
+                "camera.cam": camera_module, "datalog.log": log_module,
+                "publisher.s3": storage_module, "slack.slackPublisher": slack_module}), \
+                patch.object(main, "Outbox"), patch.object(main, "notify"), \
+                patch.object(main, "select_frame", return_value=("chosen", False)) as select, \
+                patch.object(main.signal, "signal"), patch.object(main.time, "sleep"), \
+                patch.object(main.faulthandler, "enable"):
+            self.assertEqual(main.main(), 1)
+        self.assertEqual(camera.frameQuality.call_count, 2)
+        self.assertEqual(select.call_count, 1)
+        self.assertTrue(all(candidate.quality == 0.8 for candidate in select.call_args[0][1]))
 
 
 if __name__ == "__main__":

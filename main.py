@@ -1,19 +1,23 @@
 """Mailbox door detection, bounded face search, and reliable publishing."""
 import datetime
 import faulthandler
+import math
 import os
 import signal
 import socket
 import sys
 import time
 import traceback
-from collections import deque
+
+from camera.selection import FrameBuffer, best_photo, face_score, shortlist
 
 
 SAMPLE_INTERVAL = 0.5
-MAX_OPEN_FRAMES = 20
+# Eight 1280x960 BGR frames occupy about 28 MiB, not 70 MiB for twenty.
+MAX_OPEN_FRAMES = 8
 MAX_FACE_FRAMES = 3
-FACE_SEARCH_SECONDS = 20
+FACE_SEARCH_SECONDS = 45
+MIN_FACE_SIZE = 24
 DOOR_THRESHOLD = 100
 COOLDOWN = 30
 
@@ -32,19 +36,19 @@ def notify(message):
 
 
 class DoorDetector:
-    """Confirm transitions with two samples; retain at most ten seconds of video."""
+    """Confirm transitions and retain bounded candidates across the opening."""
     def __init__(self):
-        self.frames = deque(maxlen=MAX_OPEN_FRAMES)
+        self.frames = FrameBuffer(MAX_OPEN_FRAMES, SAMPLE_INTERVAL)
         self.was_bright = False
         self.is_open = False
         self.cooldown_until = 0
 
-    def update(self, frame, brightness, now):
+    def update(self, frame, brightness, now, quality=0.0):
         if now < self.cooldown_until:
             return None
         bright = brightness > DOOR_THRESHOLD
         if bright:
-            self.frames.append(frame)
+            self.frames.add(frame, now, quality)
             if self.was_bright:
                 self.is_open = True
         elif not self.was_bright:
@@ -60,41 +64,63 @@ class DoorDetector:
 
 
 def select_frame(camera, frames, log):
-    """Try representative frames, not an unlimited backlog of DNN inferences."""
+    """Compare faces in a quality-ranked, time-diverse, bounded shortlist."""
     import cv2
-    import numpy as np
 
-    middle = len(frames) // 2
-    indices = []
-    for index in (middle, len(frames) - 1, 0):
-        if index not in indices:
-            indices.append(index)
+    fallback = best_photo(frames)
+    candidates = shortlist(frames, MAX_FACE_FRAMES)
+    best = None
+    checked = 0
+    longest_inference = 0
     started = time.monotonic()
-    for index in indices[:MAX_FACE_FRAMES]:
+    for candidate in candidates:
         # One inference can itself take many seconds on a first-generation Zero.
-        # Check between calls; systemd handles a call that never returns.
-        if time.monotonic() - started >= FACE_SEARCH_SECONDS:
+        # Don't start another that is likely to exceed the remaining budget.
+        # This is a soft bound; systemd handles a call that never returns.
+        before = time.monotonic()
+        elapsed = before - started
+        if elapsed >= FACE_SEARCH_SECONDS or (checked and
+                elapsed + longest_inference > FACE_SEARCH_SECONDS):
             log.printWrite("face search time budget reached")
             break
-        frame = frames[index]
+        frame = candidate.frame
         faces = camera.getFaces(frame)
+        longest_inference = max(longest_inference, time.monotonic() - before)
+        checked += 1
         notify("WATCHDOG=1")
+        height, width = frame.shape[:2]
         for i in range(faces.shape[2]):
-            confidence = faces[0, 0, i, 2]
-            if confidence <= camera.minimumConfidence:
+            confidence = float(faces[0, 0, i, 2])
+            if not math.isfinite(confidence) or not camera.minimumConfidence < confidence <= 1:
                 continue
-            frame = frame.copy()
-            height, width = frame.shape[:2]
-            box = faces[0, 0, i, 3:7] * np.array([width, height, width, height])
-            start_x, start_y, end_x, end_y = box.astype("int")
-            cv2.rectangle(frame, (start_x, start_y), (end_x, end_y), (0, 0, 255), 2)
-            cv2.putText(frame, "{:.2f}%".format(confidence * 100),
-                        (start_x, max(15, start_y - 10)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
-            log.printWrite("face found: {:.3f}".format(confidence))
-            return frame, True
-    log.printWrite("no face found; using middle frame")
-    return frames[middle], False
+            coordinates = [float(value) for value in faces[0, 0, i, 3:7]]
+            if not all(math.isfinite(value) for value in coordinates):
+                continue
+            start_x, start_y, end_x, end_y = [
+                max(0, min(dimension, int(value * dimension)))
+                for value, dimension in zip(coordinates, (width, height, width, height))]
+            if end_x - start_x < MIN_FACE_SIZE or end_y - start_y < MIN_FACE_SIZE:
+                continue
+            crop = frame[start_y:end_y, start_x:end_x]
+            quality = camera.frameQuality(camera.convertGray(crop))
+            area = float((end_x - start_x) * (end_y - start_y)) / (width * height)
+            score = face_score(confidence, area, quality)
+            if best is None or score > best[0]:
+                best = (score, candidate, confidence, (start_x, start_y, end_x, end_y))
+    if best is None:
+        log.printWrite("no face found in {} frames; using best photo (quality={:.3f})"
+                       .format(checked, fallback.quality))
+        return fallback.frame, False
+    score, candidate, confidence, box = best
+    selected = candidate.frame.copy()
+    start_x, start_y, end_x, end_y = box
+    cv2.rectangle(selected, (start_x, start_y), (end_x - 1, end_y - 1), (0, 0, 255), 2)
+    cv2.putText(selected, "{:.2f}%".format(confidence * 100),
+                (start_x, max(15, start_y - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2)
+    log.printWrite("selected best face from {} frames: confidence={:.3f}, score={:.3f}"
+                   .format(checked, confidence, score))
+    return selected, True
 
 
 class Outbox:
@@ -180,13 +206,17 @@ def main():
         while not stopping[0]:
             started = time.monotonic()
             frame = camera.getFrame(timeout=10)
-            brightness = camera.averageGraySpace(camera.convertGray(frame))
+            gray = camera.convertGray(frame)
+            brightness = camera.averageGraySpace(gray)
             if not ready:
                 log.printWrite("starting main loop; first fresh camera frame received")
                 notify("READY=1")
                 ready = True
             notify("WATCHDOG=1")
-            frames = detector.update(frame, brightness, started)
+            quality = 0.0
+            if brightness > DOOR_THRESHOLD and started >= detector.cooldown_until:
+                quality = camera.frameQuality(gray)
+            frames = detector.update(frame, brightness, started, quality)
             if frames:
                 log.printWrite("door closed; searching {} buffered frames (at most {})"
                                .format(len(frames), MAX_FACE_FRAMES))

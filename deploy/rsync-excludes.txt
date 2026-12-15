@@ -1,0 +1,13 @@
+# Never overwrite device-specific secrets, runtime photographs, or git history.
+.git/
+.aws/
+.ssh/
+.env*
+.DS_Store
+._*
+__pycache__/
+*.pyc
+slack/token*
+gdrive/*.json
+camera/image/
+datalog/logs/
