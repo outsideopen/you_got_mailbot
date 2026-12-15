@@ -1,61 +1,101 @@
+import time
+from threading import Condition, Thread
+
 import cv2
 import numpy as np
 from picamera.array import PiRGBArray
 from picamera import PiCamera
-from threading import Thread
 
-class Camera():                                                                                                 #Camera object - handles everything image related
-        def __init__(self):                                                                                     
-                print("initializing Pi Camera...")
 
-                self.cap = PiCamera()                                                                           #create Raspberry Pi camera module
-                self.cap.resolution = (640, 480)                                                                #define capture resolution
-                self.cap.rotation = 90                                                                          #compensate for camera orientation
-                self.cap.framerate = 30                                                                         #define capture rate
-                self.cap.led = False                                                                            #diasable camera status indicator LED
-                self.rawCapture = PiRGBArray(self.cap, size=(640, 480))                                         #image numpy array object
+class Camera:
+    """Own captured pixels and fail fast if capture stops producing fresh frames."""
+    def __init__(self):
+        print("initializing Pi Camera...")
+        self.net = cv2.dnn.readNetFromCaffe(
+            "camera/deploy.prototext.txt",
+            "camera/res10_300x300_ssd_iter_140000.caffemodel")
+        self.minimumConfidence = 0.5
+        self.condition = Condition()
+        self.frame = None
+        self.frame_number = 0
+        self.last_read = 0
+        self.capture_error = None
+        self.stopping = False
+        self.cap = PiCamera()
+        try:
+            self.cap.resolution = (640, 480)
+            self.cap.rotation = 90
+            self.cap.framerate = 5
+            self.cap.led = False
+            self.rawCapture = PiRGBArray(self.cap, size=(640, 480))
+            self.captureThread = Thread(target=self.__captureFrame)
+            self.captureThread.daemon = True
+            self.captureThread.start()
+        except Exception:
+            self.cap.close()
+            raise
+        print("done")
 
-                self.frame = None
-                self.captureThread = Thread(target=self.__captureFrame)                                         #frame retrieval thread - reduce I/O latency
-                self.captureThread.daemon = True                        
-                self.captureThread.do_run = True
-                self.captureThread.start()
-
-                self.net = cv2.dnn.readNetFromCaffe("camera/deploy.prototext.txt", "camera/res10_300x300_ssd_iter_140000.caffemodel")
-                self.minimumConfidence = 0.5
-
-                print("done")
-    
-        def __captureFrame(self):                                                                               #frame retrieval thread
-            for capture in self.cap.capture_continuous(self.rawCapture, format='bgr', use_video_port=True):     #capture frames in infinte iterator
-                self.frame = capture.array
+    def __captureFrame(self):
+        try:
+            for capture in self.cap.capture_continuous(
+                    self.rawCapture, format="bgr", use_video_port=True):
+                # Own the pixels: PiRGBArray's capture buffer is reused.
+                frame = capture.array.copy()
                 self.rawCapture.truncate(0)
+                with self.condition:
+                    if self.stopping:
+                        break
+                    self.frame = frame
+                    self.frame_number += 1
+                    self.condition.notify_all()
+        except Exception as error:
+            with self.condition:
+                self.capture_error = str(error)
+                self.condition.notify_all()
+        finally:
+            with self.condition:
+                if not self.stopping and self.capture_error is None:
+                    self.capture_error = "camera capture ended unexpectedly"
+                self.condition.notify_all()
 
-                if (self.captureThread.do_run == False):
-                    break
+    def getFrame(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while self.frame_number == self.last_read:
+                if self.capture_error is not None:
+                    raise RuntimeError("camera capture failed: " + self.capture_error)
+                if self.stopping:
+                    raise RuntimeError("camera is stopping")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("no fresh camera frame for {} seconds".format(timeout))
+                self.condition.wait(remaining)
+            if self.capture_error is not None:
+                raise RuntimeError("camera capture failed: " + self.capture_error)
+            self.last_read = self.frame_number
+            return self.frame
 
-        def averageGraySpace(self, grayFrame):                                                                  #calculate average light level from frame in gray space
-                average = np.mean(grayFrame.flatten())
-                return average
+    def averageGraySpace(self, grayFrame):
+        return float(np.mean(grayFrame))
 
-        def getFrame(self):                                                                                     #retrieve frame from camera as an array
-                return self.frame
+    def convertGray(self, frame):
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        def convertGray(self, frame):                                                                           #convert RGB frame to gray space
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                return gray
+    def getFaces(self, frame):
+        self.net.setInput(cv2.dnn.blobFromImage(
+            cv2.resize(frame, (300, 300)), 1.0, (300, 300),
+            (104.0, 177.0, 123.0)))
+        return self.net.forward()
 
-        def getFaces(self, frame):                                                                              #find faces in frame array with haarcascade classifier
-                self.net.setInput(cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 1.0, (300, 300), (104.0, 177.0, 123.0)))
-                faces = self.net.forward()
-                return faces
+    def saveFrame(self, frame, name="image.jpg"):
+        if not cv2.imwrite(name, frame):
+            raise IOError("could not save camera image: " + name)
 
-        def saveFrame(self, frame, name="image"):                                                               #save frame array to disk
-                cv2.imwrite(name, frame)
-                
-        def __del__(self):                                                                                      #close safely
-                print("stopping Pi Camera...")
-                self.captureThread.do_run = False
-                self.captureThread.join()
-                self.cap.close()
-                print("done")
+    def close(self):
+        with self.condition:
+            self.stopping = True
+            self.condition.notify_all()
+        self.captureThread.join(timeout=3)
+        self.cap.close()
+        self.rawCapture.close()

@@ -1,0 +1,26 @@
+[Unit]
+Description=Mailbox camera and Slack notifier
+# Run one supervised bot, not a detached screen session.
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/you_got_mailbot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /home/pi/you_got_mailbot/main.py
+Restart=always
+RestartSec=10
+WatchdogSec=120
+TimeoutStartSec=60
+TimeoutStopSec=15
+LimitCORE=0
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

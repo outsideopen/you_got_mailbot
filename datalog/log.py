@@ -1,23 +1,28 @@
-#simple logging class, records output
-import datetime
+import logging
+import os
+import sys
+from logging.handlers import RotatingFileHandler
+
 
 class Log:
-    def __init__(self, name = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")):
-        print("initializing Log")
-        self.file = open("datalog/logs/" + str(name), "w+")
-        self.printWrite("started log: " + str(name))
-        print("done")
+    def __init__(self):
+        os.makedirs("datalog/logs", exist_ok=True)
+        self.logger = logging.getLogger("mailbot.{}".format(id(self)))
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+        formatter = logging.Formatter("%(asctime)s %(message)s")
+        for handler in (RotatingFileHandler("datalog/logs/mailbot.log",
+                                            maxBytes=1024 * 1024, backupCount=3),
+                        logging.StreamHandler(sys.stdout)):
+            handler.setFormatter(formatter)
+            self.logger.addHandler(handler)
+        self.printWrite("started MailBot log")
 
     def printWrite(self, line):
-        self.record(line)
-        print(line)
+        # Both handlers flush each record, so forced restarts won't hide errors.
+        self.logger.info(line)
 
-    def record(self, line):
-        self.file.write(line+"\r\n")
-
-    def __del__(self):
-        print("stopping Log")
-        self.printWrite("end log")
-        self.file.close()
-        print("done")
-        
+    def close(self):
+        for handler in self.logger.handlers[:]:
+            handler.close()
+            self.logger.removeHandler(handler)

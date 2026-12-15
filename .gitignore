@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__
+credentials.json
+storage.json
+token
+
+# Keep generated photos, queued notifications, and logs out of git.
+/camera/image/*
+!/camera/image/README.txt
+/datalog/logs/*
+!/datalog/logs/README.txt
+*.pyc
